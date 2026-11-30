@@ -438,6 +438,57 @@ def _cosine(a: Optional[list[float]], b: Optional[list[float]]) -> float:
     return float(va @ vb) / denom if denom > 0 else 0.0
 
 
+# Evidence fill (GR_FINAL_FILL=relevance, off by default). A policy may keep much
+# less evidence than its allowance (GR_CONTEXT_BUDGET_TOKENS). Once research has
+# ended, the unused part is filled with pages the run already retrieved but did
+# not keep, most relevant to the query first. Everything the policy kept stays,
+# and no search or LLM call is made. It works with any policy, so a baseline can
+# be run with the same fill. Retention records (was_retained) are unchanged.
+ENV_FINAL_FILL = "GR_FINAL_FILL"
+FINAL_FILL_MODES = ("", "off", "relevance")
+
+
+def _final_fill_mode() -> str:
+    mode = os.environ.get(ENV_FINAL_FILL, "").strip().lower()
+    if mode not in FINAL_FILL_MODES:
+        raise ValueError(f"{ENV_FINAL_FILL}={mode!r} is not one of {FINAL_FILL_MODES}")
+    return "" if mode == "off" else mode
+
+
+def fill_unused_evidence(
+    retained: Dict[str, Any],
+    evidence: Dict[str, Any],
+    query_embedding: Optional[list[float]],
+    token_budget: int | None,
+) -> tuple[List[Any], Dict[str, Any]]:
+    """``retained`` plus unkept items of ``evidence``, by cosine similarity to the
+    query, while their estimated tokens fit ``token_budget``. Items that do not
+    fit or have no embedding are skipped. Returns the items in ``evidence``
+    order and a stats dict."""
+    if not token_budget or token_budget <= 0:
+        raise ValueError(f"{ENV_FINAL_FILL} needs a positive context budget (GR_CONTEXT_BUDGET_TOKENS)")
+    if not query_embedding:
+        raise ValueError(f"{ENV_FINAL_FILL}=relevance needs the query embedding")
+    cost = {i: estimate_tokens(str(e.content)) for i, e in evidence.items()}
+    used = before = sum(estimate_tokens(str(e.content)) for e in retained.values())
+    pool = [i for i, e in evidence.items() if i not in retained and e.embedding]
+    added: set[str] = set()
+    for i in sorted(pool, key=lambda i: (-_cosine(query_embedding, evidence[i].embedding), i)):
+        if used + cost[i] <= token_budget:
+            added.add(i)
+            used += cost[i]
+    items = [retained.get(i, e) for i, e in evidence.items() if i in retained or i in added]
+    items += [e for i, e in retained.items() if i not in evidence]
+    return items, {
+        "fill_mode": "relevance",
+        "fill_token_budget": token_budget,
+        "fill_policy_items": len(retained),
+        "fill_policy_tokens_est": before,
+        "fill_added_items": len(added),
+        "fill_added_tokens_est": used - before,
+    }
+
+
 def build_final_context(
     learnings: List[str],
     evidence: List[Any],
@@ -613,6 +664,7 @@ class DeepResearchSkill:
         self.budget_exclude_tags = frozenset(exclude)
         # What reached the writer and where collected words were cut.
         self.writer_context_info: Dict[str, Any] = {}
+        _final_fill_mode()  # a misspelled GR_FINAL_FILL fails before any research
         self.research_budget_info: Dict[str, Any] = {
             "research_budget": self.research_budget,
             "output_weight": self.budget_output_weight,
@@ -1585,6 +1637,14 @@ Return ONLY a JSON object using this exact schema:
         if self.orchestrator is not None and final_mode == "ranked":
             share_raw = os.environ.get(ENV_FINAL_LEARNINGS_SHARE, "").strip()
             retained = list(self.trajectory_logger.get_retained_evidence().values())
+            fill_stats: Dict[str, Any] = {}
+            if _final_fill_mode():
+                retained, fill_stats = fill_unused_evidence(
+                    self.trajectory_logger.get_retained_evidence(),
+                    self.trajectory_logger.get_all_evidence(),
+                    self.query_embedding,
+                    self.token_budget,
+                )
 
             def build(max_words: int | None = None) -> List[Any]:
                 max_words = max_words or _max_context_words()
@@ -1600,8 +1660,11 @@ Return ONLY a JSON object using this exact schema:
                 logger.info(f"Final context: {stats}")
                 last_stats.clear()
                 last_stats.update(stats)
+                last_stats.update(fill_stats)
                 return ctx
         else:
+            if _final_fill_mode():
+                raise ValueError(f"{ENV_FINAL_FILL} needs an orchestration policy and GR_FINAL_CONTEXT=ranked")
             if self.orchestrator is not None:
                 results['context'] = self._retained_context()
             if results.get('context'):
