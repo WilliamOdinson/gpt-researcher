@@ -57,6 +57,9 @@ async def choose_agent(
             **kwargs
         )
 
+        if not response:
+            return await handle_json_error(response)
+
         # Prefer json_repair so fenced / lightly broken LLM JSON succeeds
         # on the hot path instead of always falling through exception handling.
         try:

@@ -1,15 +1,56 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from langchain_openai import ChatOpenAI
 
 from gpt_researcher.utils import llm
+from gpt_researcher.actions.agent_creator import choose_agent
 from gpt_researcher.utils.research_budget import (
     ResearchBudget, NoBudget, InvalidBudget, active_budget, input_bound,
 )
 
 
 MODEL = "gpt-6.1-sol-1gtjfzlv8i"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [True, False])
+async def test_empty_agent_selection_fallback_is_strict_only(monkeypatch, strict):
+    attempts = []
+
+    class Provider:
+        last_response_metadata = {}
+        last_usage_metadata = {"input_tokens": 20, "output_tokens": 10}
+
+        async def get_chat_response(self, *args, **kwargs):
+            attempts.append(1)
+            return "" if len(attempts) == 1 else '{"server":"Chosen","agent_role_prompt":"Research."}'
+
+    async def no_sleep(_):
+        pass
+
+    monkeypatch.setattr(llm, "get_llm", lambda *args, **kwargs: Provider())
+    monkeypatch.setattr(llm.asyncio, "sleep", no_sleep)
+    costs = []
+    ledger = ResearchBudget(10000, ())
+    token = active_budget.set(ledger if strict else None)
+    try:
+        agent, _ = await choose_agent(
+            "fixture", SimpleNamespace(smart_llm_model=MODEL, smart_llm_provider="openai", llm_kwargs={}),
+            cost_callback=costs.append,
+        )
+    finally:
+        active_budget.reset(token)
+    assert agent == ("Default Agent" if strict else "Chosen")
+    assert len(attempts) == (1 if strict else 2)
+    if strict:
+        stats = ledger.snapshot()
+        assert stats["confirmed_spend"] == stats["conservative_spend"] == 70
+        assert stats["agent_selection_fallbacks"] == 1
+        assert stats["attempts"][0]["outcome"] == "empty_response"
+        assert stats["attempts"][0]["fallback"] == "default_agent"
+        assert costs == pytest.approx([0.00007])
 MESSAGES = [{"role": "user", "content": "example"}]
 STAGE = "deep_research_plan"
 

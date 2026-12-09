@@ -327,6 +327,14 @@ async def create_chat_completion(
             if ledger.invalid:
                 raise InvalidBudget("Provider usage exceeded the strict reservation")
         if not response:
+            if ledger and usage_tag == "agent_selection":
+                row["fallback"] = "default_agent"
+                call.update(
+                    input_tokens=row.get("input_tokens", 0),
+                    output_tokens=row.get("output_tokens", 0),
+                )
+                _finish("default_agent_fallback")
+                return ""
             last_exception = RuntimeError("Empty response from LLM provider")
             log.warning(f"LLM returned empty response (attempt {attempt}/{max_attempts})")
             if ledger and usage_tag == "deep_research_plan":

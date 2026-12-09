@@ -177,4 +177,7 @@ class ResearchBudget:
                     utilization_pct=100*self.committed/self.total, actual_overshoot=max(0, self.actual-self.total),
                     conservative_overshoot=max(0, self.committed-self.total),
                     reservation_high_water=self.high_water, denied=self.denied,
+                    agent_selection_fallbacks=sum(
+                        row.get("fallback") == "default_agent" for row in self.attempts
+                    ),
                     stages=stages, attempts=self.attempts)
