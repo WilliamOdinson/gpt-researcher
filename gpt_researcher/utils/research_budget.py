@@ -131,10 +131,17 @@ class ResearchBudget:
 
     def snapshot(self):
         assert not self.pending
+        stages = {}
+        for row in self.attempts:
+            stage = stages.setdefault(row["stage"], dict(attempts=0, input_tokens=0, output_tokens=0))
+            stage["attempts"] += 1
+            for field in ("input_tokens", "output_tokens"):
+                stage[field] += row.get(field, 0)
         return dict(guarantee_scope="local_conservative_envelope", valid=not self.invalid,
                     input_method="UTF-8 content bytes + 64 + 16 per message",
                     confirmed_spend=self.actual, conservative_spend=self.committed,
                     uncertain_spend=self.uncertain, remaining=self.total-self.committed,
                     utilization_pct=100*self.committed/self.total, actual_overshoot=max(0, self.actual-self.total),
                     conservative_overshoot=max(0, self.committed-self.total),
-                    reservation_high_water=self.high_water, denied=self.denied, attempts=self.attempts)
+                    reservation_high_water=self.high_water, denied=self.denied,
+                    stages=stages, attempts=self.attempts)
