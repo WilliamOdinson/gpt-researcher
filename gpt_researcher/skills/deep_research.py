@@ -14,7 +14,7 @@ from gpt_researcher.llm_provider.generic.base import ReasoningEfforts
 from ..utils.latency_tracker import LatencyTracker
 from ..utils.llm import create_chat_completion
 from ..utils.research_budget import (
-    ResearchBudget, NoBudget, InvalidBudget, active_budget, evidence_view,
+    ResearchBudget, NoBudget, active_budget, evidence_view,
     document_chunks, result_chunks, reject_bypass,
 )
 from ..utils.enum import ReportType, ReportSource, Tone
@@ -640,6 +640,9 @@ class DeepResearchSkill:
         )
 
     def _research_spend(self) -> float:
+        ledger = active_budget.get()
+        if ledger:
+            return ledger.actual
         return research_spend(
             TokenTracker.get_per_usage_totals(), self.budget_output_weight, self.budget_exclude_tags
         )
@@ -649,6 +652,9 @@ class DeepResearchSkill:
         time, records where and stops every pending recursion."""
         if self.research_budget is None:
             return False
+        ledger = active_budget.get()
+        if ledger:
+            return ledger.invalid or ledger.committed >= ledger.total
         info = self.research_budget_info
         if info["exhausted"]:
             return True
@@ -1597,7 +1603,17 @@ Return ONLY a JSON object using this exact schema:
         ledger = active_budget.get()
         if ledger:
             strict = ledger.snapshot()
-            strict["policy_checkpoints"] = len(self.trajectory_logger.trajectory.rounds)
+            rounds = self.trajectory_logger.trajectory.rounds
+            strict["policy_checkpoints"] = len(rounds)
+            strict["termination_reason"] = (
+                "invalid_accounting" if ledger.invalid else
+                "budget_limited" if ledger.denied or not strict["remaining"] else
+                "research_completed"
+            )
+            strict["policy_calls_confirmed"] = sum(
+                row["stage"] == "orchestrator" and "input_tokens" in row
+                for row in ledger.attempts
+            )
             strict["budget_preempted_first_policy"] = bool(
                 ledger.denied and not any(row["stage"] == "orchestrator" for row in ledger.attempts)
                 and (self.policy_name in {"prompted", "prompted_scores"}
