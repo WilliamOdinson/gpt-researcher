@@ -36,7 +36,8 @@ async def test_fit_and_invalidate():
     ledger = ResearchBudget(800, ())
     original = [{"role": "user", "content": "query: " + "x"*900 + " end"}]
     fitted, row = await ledger.reserve(
-        original, 4000, STAGE, MODEL, "openai", ("query: ", ["short", "x"*900], " end"),
+        original, 4000, "deep_process_results", MODEL, "openai",
+        ("query: ", ["short", "x"*900], " end"),
     )
     assert fitted[0]["content"] == "query: short end"
     ledger.settle(row, {"input_tokens": 999, "output_tokens": 1}, "response")
@@ -71,7 +72,7 @@ async def test_dispatch_retry_and_exclusion(monkeypatch):
     token = active_budget.set(ledger)
     try:
         assert await llm.create_chat_completion(
-            MESSAGES, MODEL, llm_provider="openai", usage_tag=STAGE,
+            MESSAGES, MODEL, llm_provider="openai", usage_tag="deep_process_results",
             llm_kwargs={"max_retries": 7},
         ) == "done"
         await llm.create_chat_completion(MESSAGES, MODEL, llm_provider="openai",
@@ -127,3 +128,38 @@ async def test_dispatch_interruption(monkeypatch, cancel):
         active_budget.reset(token)
     assert ledger.attempts[0]["uncertainty"] == ("cancelled" if cancel else "timeout")
     assert ledger.snapshot()["uncertain_spend"] == ledger.attempts[0]["reserved"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enough_budget", [True, False])
+async def test_planning_retry_needs_less_evidence_and_greater_headroom(monkeypatch, enough_budget):
+    messages = [{"role": "user", "content": "query " + "a"*900 + "b"*900}]
+    evidence = ("query ", ["a"*900, "b"*900], "")
+    ledger = ResearchBudget(8000 if enough_budget else 1000, ())
+
+    class Empty:
+        last_response_metadata = {}
+
+        def __init__(self, cap):
+            self.last_usage_metadata = {"input_tokens": 20, "output_tokens": cap}
+
+        async def get_chat_response(self, *args, **kwargs):
+            return ""
+
+    monkeypatch.setattr(llm, "get_llm", lambda _, **opts: Empty(opts["max_tokens"]))
+    token = active_budget.set(ledger)
+    try:
+        with pytest.raises(NoBudget):
+            await llm.create_chat_completion(
+                messages, MODEL, llm_provider="openai", usage_tag=STAGE, budget_evidence=evidence,
+            )
+    finally:
+        active_budget.reset(token)
+    assert len(ledger.attempts) == (2 if enough_budget else 1)
+    first = ledger.attempts[0]
+    if enough_budget:
+        assert first["granted"] == 600
+        retry = ledger.attempts[1]
+        assert retry["input_bound"] < first["input_bound"]
+        assert retry["granted"] > first["granted"]
+    assert ledger.snapshot()["conservative_spend"] <= ledger.total

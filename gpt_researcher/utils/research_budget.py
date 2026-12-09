@@ -20,6 +20,7 @@ MINIMUM = {
     "agent_selection": 128, "subquery_generation": 128,
     "deep_process_results": 128, "orchestrator": 96,
 }
+PLANNING_COMPLETION_TARGET = 600
 
 
 def reject_bypass():
@@ -62,7 +63,7 @@ class ResearchBudget:
         self.checkpoints = []
         self.run_id = uuid4().hex
 
-    async def reserve(self, messages, limit, tag, model, provider, evidence=None):
+    async def reserve(self, messages, limit, tag, model, provider, evidence=None, *, planning_retry=None):
         if (tag not in MINIMUM or provider != "openai"
                 or model != "gpt-6.1-sol-1gtjfzlv8i"
                 or any(set(m) != {"role", "content"} or not isinstance(m["content"], str)
@@ -76,15 +77,29 @@ class ResearchBudget:
             fitted = messages
             bound, margin = input_bound(fitted)
             kept = None
-            if evidence is not None and bound + 5 * MINIMUM[tag] > free:
+            minimum = MINIMUM[tag]
+            target = minimum
+            output_limit = limit
+            if tag == "deep_research_plan":
+                if planning_retry is None:
+                    output_limit = min(limit or PLANNING_COMPLETION_TARGET, PLANNING_COMPLETION_TARGET)
+                    target = output_limit
+                else:
+                    minimum = target = planning_retry["granted"] + 1
+                    if evidence is None:
+                        raise NoBudget(tag)
+            if evidence is not None and (bound + 5 * target > free or planning_retry is not None):
                 prefix, chunks, suffix = evidence
                 fitted = [*messages[:-1], {**messages[-1], "content": prefix + suffix}]
                 bound, margin = input_bound(fitted)
+                target = max(minimum, min(target, (free - bound) // 5))
                 kept = 0
                 selected = []
                 for chunk in chunks:
                     size = len(chunk.encode("utf-8"))
-                    if bound + size + 5 * MINIMUM[tag] > free:
+                    if bound + size + 5 * target > free or (
+                        planning_retry is not None and bound + size >= planning_retry["input_bound"]
+                    ):
                         if tag == "deep_process_results":
                             room = free - bound - 5 * MINIMUM[tag]
                             header, newline, body = chunk.lstrip("\n").partition("\n")
@@ -102,8 +117,8 @@ class ResearchBudget:
                     bound += size
                     kept += 1
                 fitted[-1]["content"] = prefix + "".join(selected) + suffix
-            cap = min(limit if limit is not None else free, (free - bound) // 5)
-            if cap >= MINIMUM[tag]:
+            cap = min(output_limit if output_limit is not None else free, (free - bound) // 5)
+            if cap >= minimum and (planning_retry is None or bound < planning_retry["input_bound"]):
                 reserved = bound + 5 * cap
                 self.pending += reserved
                 self.high_water = max(self.high_water, self.pending)
@@ -112,6 +127,9 @@ class ResearchBudget:
                            evidence_total=len(evidence[1]) if evidence else None,
                            evidence_kept=(len(evidence[1]) if kept is None else kept) if evidence else None,
                            evidence_bytes_removed=input_bound(messages)[0] - bound)
+                if tag == "deep_research_plan":
+                    row["planning_target"] = PLANNING_COMPLETION_TARGET
+                    row["planning_empty_retry"] = planning_retry is not None
                 self.attempts.append(row)
                 return fitted, row
             if not self.pending:

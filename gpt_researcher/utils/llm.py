@@ -26,7 +26,7 @@ from .latency_tracker import LatencyTracker
 from .llm_call_log import LLMCallLog
 from .token_tracker import TokenTracker
 from .validators import Subtopics
-from .research_budget import active_budget, InvalidBudget, reject_bypass
+from .research_budget import active_budget, InvalidBudget, NoBudget, reject_bypass
 
 
 _AZURE_FLEX_MODELS = {"gpt-6.1-sol-1gtjfzlv8i"}
@@ -234,6 +234,7 @@ async def create_chat_completion(
         LLMCallLog.record(call)
 
     attempt = 0
+    planning_retry = None
     capacity_backoff = CAPACITY_BACKOFF_START_S
 
     def settle_attempt(row, request_messages, outcome, output=""):
@@ -258,7 +259,8 @@ async def create_chat_completion(
         request_messages = messages
         if ledger:
             request_messages, row = await ledger.reserve(
-                messages, max_tokens, usage_tag, model, llm_provider, budget_evidence
+                messages, max_tokens, usage_tag, model, llm_provider, budget_evidence,
+                planning_retry=planning_retry,
             )
             row.update(call_id=id(call), attempt=len(ledger.attempts))
             try:
@@ -281,6 +283,8 @@ async def create_chat_completion(
         except asyncio.TimeoutError as exc:
             if ledger:
                 settle_attempt(row, request_messages, "timeout")
+            if planning_retry is not None:
+                raise
             last_exception = exc
             call["timeouts"] += 1
             log.warning(
@@ -293,6 +297,8 @@ async def create_chat_completion(
         except Exception as exc:
             if ledger:
                 settle_attempt(row, request_messages, "request_error")
+            if planning_retry is not None:
+                raise
             last_exception = exc
             if is_capacity_error(exc) and call["capacity_wait_s"] < capacity_max_wait_s:
                 # Flex has no capacity right now: wait and retry without using
@@ -323,6 +329,11 @@ async def create_chat_completion(
         if not response:
             last_exception = RuntimeError("Empty response from LLM provider")
             log.warning(f"LLM returned empty response (attempt {attempt}/{max_attempts})")
+            if ledger and usage_tag == "deep_research_plan":
+                if planning_retry is not None or budget_evidence is None:
+                    raise NoBudget("Planning returned no visible response")
+                planning_retry = row
+                continue
             if attempt < max_attempts:
                 await asyncio.sleep(min(2 ** (attempt - 1), 8))
             continue
