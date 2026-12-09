@@ -8,6 +8,7 @@ import gpt_researcher
 from gpt_researcher.actions.report_generation import generate_report
 from gpt_researcher.mcp.research import MCPResearchSkill
 from gpt_researcher.skills import deep_research as deep
+from gpt_researcher.skills.writer import ReportGenerator
 from gpt_researcher.utils import llm
 from gpt_researcher.utils.research_budget import (
     InvalidBudget, ResearchBudget, active_budget, input_bound,
@@ -151,3 +152,11 @@ async def test_direct_bypasses_rejected():
             await policy._ask(object(), {}, {})
     finally:
         active_budget.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_writer_marks_no_source_fallback():
+    writer = ReportGenerator.__new__(ReportGenerator)
+    writer.researcher = SimpleNamespace(context="", query="fixture", get_research_images=lambda: [])
+    assert "could not gather any source material" in await writer.write_report()
+    assert writer.researcher.no_source_fallback is True

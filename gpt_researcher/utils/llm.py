@@ -235,6 +235,21 @@ async def create_chat_completion(
 
     attempt = 0
     capacity_backoff = CAPACITY_BACKOFF_START_S
+
+    def settle_attempt(row, request_messages, outcome, output=""):
+        ledger.settle(row, provider.last_usage_metadata, outcome)
+        if "input_tokens" not in row:
+            return
+        cost = calculate_llm_cost(
+            llm_provider=llm_provider, model=model, input_content=str(request_messages),
+            output_content=output, response_metadata=provider.last_response_metadata,
+            usage_metadata=provider.last_usage_metadata, request_options=provider_kwargs,
+        )
+        row["estimated_cost_usd"] = cost
+        TokenTracker.track_tokens(model, row["input_tokens"], row["output_tokens"], cost, usage_tag)
+        if cost_callback:
+            cost_callback(cost)
+
     while attempt < max_attempts:
         attempt += 1
         call["attempts"] = attempt
@@ -261,11 +276,11 @@ async def create_chat_completion(
                 response = await request
         except asyncio.CancelledError:
             if ledger:
-                ledger.settle(row, provider.last_usage_metadata, "cancelled")
+                settle_attempt(row, request_messages, "cancelled")
             raise
         except asyncio.TimeoutError as exc:
             if ledger:
-                ledger.settle(row, provider.last_usage_metadata, "timeout")
+                settle_attempt(row, request_messages, "timeout")
             last_exception = exc
             call["timeouts"] += 1
             log.warning(
@@ -277,7 +292,7 @@ async def create_chat_completion(
             continue
         except Exception as exc:
             if ledger:
-                ledger.settle(row, provider.last_usage_metadata, "request_error")
+                settle_attempt(row, request_messages, "request_error")
             last_exception = exc
             if is_capacity_error(exc) and call["capacity_wait_s"] < capacity_max_wait_s:
                 # Flex has no capacity right now: wait and retry without using
@@ -302,11 +317,9 @@ async def create_chat_completion(
             continue
 
         if ledger:
-            ledger.settle(row, provider.last_usage_metadata, "missing_usage" if response else "empty_response")
+            settle_attempt(row, request_messages, "response" if response else "empty_response", response or "")
             if ledger.invalid:
                 raise InvalidBudget("Provider usage exceeded the strict reservation")
-            if not response and "input_tokens" in row:
-                TokenTracker.track_tokens(model, row["input_tokens"], row["output_tokens"], usage_tag=usage_tag)
         if not response:
             last_exception = RuntimeError("Empty response from LLM provider")
             log.warning(f"LLM returned empty response (attempt {attempt}/{max_attempts})")
@@ -314,17 +327,18 @@ async def create_chat_completion(
                 await asyncio.sleep(min(2 ** (attempt - 1), 8))
             continue
 
-        llm_costs = calculate_llm_cost(
-            llm_provider=llm_provider,
-            model=model,
-            input_content=str(request_messages),
-            output_content=response,
-            response_metadata=provider.last_response_metadata,
-            usage_metadata=provider.last_usage_metadata,
-            request_options=provider_kwargs,
-        )
-        if cost_callback:
-            cost_callback(llm_costs)
+        if not ledger:
+            llm_costs = calculate_llm_cost(
+                llm_provider=llm_provider,
+                model=model,
+                input_content=str(request_messages),
+                output_content=response,
+                response_metadata=provider.last_response_metadata,
+                usage_metadata=provider.last_usage_metadata,
+                request_options=provider_kwargs,
+            )
+            if cost_callback:
+                cost_callback(llm_costs)
 
         _input_tokens = 0
         _output_tokens = 0
@@ -332,7 +346,8 @@ async def create_chat_completion(
         if isinstance(usage_meta, dict):
             _input_tokens = usage_meta.get("input_tokens", 0) or usage_meta.get("prompt_tokens", 0) or 0
             _output_tokens = usage_meta.get("output_tokens", 0) or usage_meta.get("completion_tokens", 0) or 0
-        TokenTracker.track_tokens(model, _input_tokens, _output_tokens, llm_costs, usage_tag=usage_tag)
+        if not ledger:
+            TokenTracker.track_tokens(model, _input_tokens, _output_tokens, llm_costs, usage_tag=usage_tag)
         LatencyTracker.track_latency("llm", time.time() - _llm_start, source=model, start=_llm_start)
         meta = provider.last_response_metadata
         call.update(

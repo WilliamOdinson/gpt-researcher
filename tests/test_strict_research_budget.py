@@ -81,6 +81,9 @@ async def test_dispatch_retry_and_exclusion(monkeypatch):
     assert len(ledger.attempts) == 2
     assert all(c["max_retries"] == 0 and c["max_tokens"] < 1000 for c in configs[:2])
     assert ledger.snapshot()["confirmed_spend"] == 240
+    assert [row["outcome"] for row in ledger.attempts] == ["empty_response", "response"]
+    assert all(row["usage_status"] == "confirmed" for row in ledger.attempts)
+    assert all(row["estimated_cost_usd"] == pytest.approx(0.00012) for row in ledger.attempts)
 
 
 @pytest.mark.asyncio

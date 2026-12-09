@@ -83,6 +83,7 @@ class ReportGenerator:
         # silently write a confident, sourced-looking report - abstain so it is visible.
         _ctx = "\n".join(context) if isinstance(context, list) else str(context or "")
         if not _ctx.strip():
+            self.researcher.no_source_fallback = True
             return (
                 f'I could not gather any source material for "{self.researcher.query}". '
                 "No sources were retrieved (searches may have returned nothing or been "

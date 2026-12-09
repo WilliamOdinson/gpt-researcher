@@ -129,7 +129,8 @@ class ResearchBudget:
             i, o = usage["input_tokens"], usage["output_tokens"]
             charge = i + 5 * o
             self.actual += charge
-            row.update(input_tokens=i, output_tokens=o, input_error=i-row["input_bound"])
+            row.update(input_tokens=i, output_tokens=o, input_error=i-row["input_bound"],
+                       usage_status="confirmed")
             if i > row["input_bound"] or o > row["granted"]:
                 self.invalid = True
                 row["bound_violation"] = True
@@ -137,7 +138,7 @@ class ResearchBudget:
         else:
             charge = reserved
             self.uncertain += charge
-            row["uncertainty"] = reason
+            row.update(uncertainty=reason, usage_status="missing_usage")
         self.committed += charge
         row.update(outcome=reason, reconciliation_delta=reserved-charge)
         self.changed.set()
