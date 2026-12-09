@@ -59,6 +59,7 @@ class ResearchBudget:
         self.invalid = False
         self.changed = asyncio.Event()
         self.attempts = []
+        self.checkpoints = []
         self.run_id = uuid4().hex
 
     async def reserve(self, messages, limit, tag, model, provider, evidence=None):
@@ -84,6 +85,18 @@ class ResearchBudget:
                 for chunk in chunks:
                     size = len(chunk.encode("utf-8"))
                     if bound + size + 5 * MINIMUM[tag] > free:
+                        if tag == "deep_process_results":
+                            room = free - bound - 5 * MINIMUM[tag]
+                            header, newline, body = chunk.lstrip("\n").partition("\n")
+                            if newline and header.startswith(("Source:", "URL:")):
+                                prefix_bytes = ("\n" + header + "\n").encode("utf-8")
+                                if len(prefix_bytes) < room:
+                                    partial = body.encode("utf-8")[:room-len(prefix_bytes)].decode("utf-8", "ignore")
+                                    if partial:
+                                        excerpt = prefix_bytes.decode("utf-8") + partial
+                                        selected.append(excerpt)
+                                        bound += len(excerpt.encode("utf-8"))
+                                        kept += 1
                         break
                     selected.append(chunk)
                     bound += size
@@ -97,7 +110,8 @@ class ResearchBudget:
                 row = dict(run_id=self.run_id, stage=tag, model=model, provider=provider, input_bound=bound,
                            margin=margin, requested=limit, granted=cap, reserved=reserved,
                            evidence_total=len(evidence[1]) if evidence else None,
-                           evidence_kept=(len(evidence[1]) if kept is None else kept) if evidence else None)
+                           evidence_kept=(len(evidence[1]) if kept is None else kept) if evidence else None,
+                           evidence_bytes_removed=input_bound(messages)[0] - bound)
                 self.attempts.append(row)
                 return fitted, row
             if not self.pending:

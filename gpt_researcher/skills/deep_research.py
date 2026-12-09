@@ -1411,7 +1411,25 @@ Return ONLY a JSON object using this exact schema:
                 research_budget=self.research_budget,
                 research_spend=self._research_spend() if self.research_budget is not None else None,
             )
+            ledger = active_budget.get()
+            checkpoint = None
+            if ledger:
+                checkpoint = dict(
+                    round=round_id, depth=current_tree_depth,
+                    branch_count=len(results), policy=self.policy_name,
+                    candidate_evidence_ids=[item.item_id for item in inp.pool],
+                )
+                ledger.checkpoints.append(checkpoint)
             decision = await self.orchestrator.decide(inp)
+            if checkpoint is not None:
+                checkpoint.update(
+                    retained_ids=sorted(decision.kept_ids),
+                    rewritten_ids=sorted(decision.rewritten),
+                    retention_changed=bool(decision.rewritten or any(
+                        item.item_id not in decision.kept_ids for item in inp.pool
+                    )),
+                    fallback=bool(decision.meta.get("parse_failure")),
+                )
 
             # m: apply retention and any compression to the logger's evidence.
             for iid, text in decision.rewritten.items():
@@ -1603,8 +1621,14 @@ Return ONLY a JSON object using this exact schema:
         ledger = active_budget.get()
         if ledger:
             strict = ledger.snapshot()
-            rounds = self.trajectory_logger.trajectory.rounds
-            strict["policy_checkpoints"] = len(rounds)
+            strict["policy_checkpoints"] = len(ledger.checkpoints)
+            strict["first_policy_checkpoint_reached"] = bool(ledger.checkpoints)
+            strict["policy_decisions"] = ledger.checkpoints
+            strict["achieved_depth"] = max((r["depth"] for r in ledger.checkpoints), default=0)
+            strict["achieved_breadth_by_depth"] = {
+                depth: max(r["branch_count"] for r in ledger.checkpoints if r["depth"] == depth)
+                for depth in sorted({r["depth"] for r in ledger.checkpoints})
+            }
             strict["termination_reason"] = (
                 "invalid_accounting" if ledger.invalid else
                 "budget_limited" if ledger.denied or not strict["remaining"] else
