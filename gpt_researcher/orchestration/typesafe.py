@@ -342,6 +342,8 @@ class TypeSafePolicy(OrchestrationPolicy):
     async def _ask(self, client: Any, state: Any, questions: dict[str, Any]) -> Any | None:
         """One System One request; failures are logged, counted, and return
         ``None`` so the round degrades instead of crashing the run."""
+        from ..utils.research_budget import reject_bypass
+        reject_bypass()
         try:
             resp = await client.system_one(state=state, questions=questions, model=self.model)
         except Exception as exc:

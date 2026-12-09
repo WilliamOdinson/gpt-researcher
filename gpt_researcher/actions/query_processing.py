@@ -7,6 +7,7 @@ from gpt_researcher.llm_provider.generic.base import ReasoningEfforts
 from ..config import Config
 from ..prompts import PromptFamily
 from ..utils.llm import create_chat_completion
+from ..utils.research_budget import active_budget, evidence_view, result_chunks, NoBudget, InvalidBudget
 
 
 def _normalize_sub_queries(parsed: Any, fallback_query: str) -> List[str]:
@@ -114,6 +115,8 @@ async def generate_sub_queries(
         context=context,
     )
 
+    if active_budget.get() and isinstance(context, list):
+        kwargs["budget_evidence"] = evidence_view(gen_queries_prompt, str(context), result_chunks(context))
     try:
         response = await create_chat_completion(
             model=cfg.strategic_llm_model,
@@ -126,6 +129,8 @@ async def generate_sub_queries(
             usage_tag="subquery_generation",
             **kwargs
         )
+    except (NoBudget, InvalidBudget):
+        raise
     except Exception as e:
         logger.warning(f"Error with strategic LLM: {e}. Retrying with max_tokens={cfg.strategic_token_limit}.")
         logger.warning(f"See https://github.com/assafelovic/gpt-researcher/issues/1022")
@@ -141,6 +146,8 @@ async def generate_sub_queries(
                 **kwargs
             )
             logger.warning(f"Retrying with max_tokens={cfg.strategic_token_limit} successful.")
+        except (NoBudget, InvalidBudget):
+            raise
         except Exception as e:
             logger.warning(f"Retrying with max_tokens={cfg.strategic_token_limit} failed.")
             logger.warning(f"Error with strategic LLM: {e}. Falling back to smart LLM.")

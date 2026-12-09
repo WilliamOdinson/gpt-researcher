@@ -32,6 +32,8 @@ class MCPResearchSkill:
         self.researcher = researcher
 
     async def conduct_research_with_tools(self, query: str, selected_tools: List) -> List[Dict[str, str]]:
+        from ..utils.research_budget import reject_bypass
+        reject_bypass()
         """
         Use LLM with bound tools to conduct intelligent research.
         
@@ -268,4 +270,4 @@ class MCPResearchSkill:
             }
             search_results.append(search_result)
         
-        return search_results 
+        return search_results

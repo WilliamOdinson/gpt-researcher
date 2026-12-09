@@ -14,6 +14,7 @@ from langchain_core.tools import tool
 
 from .costs import calculate_llm_cost
 from .llm import create_chat_completion
+from .research_budget import reject_bypass
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ async def create_chat_completion_with_tools(
     Raises:
         Exception: If tool-enabled completion fails, falls back to simple completion
     """
+    reject_bypass()
     try:
         from ..llm_provider.generic.base import GenericLLMProvider
         

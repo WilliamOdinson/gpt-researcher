@@ -13,6 +13,10 @@ import numpy as np
 from gpt_researcher.llm_provider.generic.base import ReasoningEfforts
 from ..utils.latency_tracker import LatencyTracker
 from ..utils.llm import create_chat_completion
+from ..utils.research_budget import (
+    ResearchBudget, NoBudget, InvalidBudget, active_budget, evidence_view,
+    document_chunks, result_chunks, reject_bypass,
+)
 from ..utils.enum import ReportType, ReportSource, Tone
 from ..utils.scraper_cache import _global_scraper_cache
 from ..utils.search_cache import _global_search_cache
@@ -672,7 +676,7 @@ class DeepResearchSkill:
         pending = set(tasks)
         while pending:
             _, pending = await asyncio.wait(pending, timeout=RESEARCH_BUDGET_POLL_S)
-            if pending and self._research_budget_exhausted():
+            if pending and active_budget.get() is None and self._research_budget_exhausted():
                 for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -867,6 +871,14 @@ class DeepResearchSkill:
             llm_kwargs["base_url"] = base_url
             llm_kwargs["openai_api_key"] = os.environ.get("GR_ORCH_LLM_API_KEY", "").strip() or "EMPTY"
             llm_kwargs["api_key"] = llm_kwargs["openai_api_key"]
+        evidence = None
+        if active_budget.get() and not self.orchestrator_is_local:
+            text = messages[-1]["content"]
+            head, marker, tail = text.partition("Evidence pool (")
+            if marker:
+                header, _, body = tail.partition("\n")
+                rows, sep, rest = body.partition("\n\n")
+                evidence = (head + marker + header + "\n", rows.splitlines(keepends=True), sep + rest)
         return await create_chat_completion(
             messages=messages,
             llm_provider=provider,
@@ -875,6 +887,7 @@ class DeepResearchSkill:
             max_tokens=2000,
             llm_kwargs=llm_kwargs,
             usage_tag="orchestrator",
+            budget_evidence=evidence,
         )
 
     @staticmethod
@@ -1006,6 +1019,7 @@ Return ONLY a JSON object using this exact schema:
             temperature=0.4,
             llm_kwargs=self.researcher.cfg.llm_kwargs,
             usage_tag="deep_research_plan",
+            budget_evidence=evidence_view(messages[-1]["content"], str(search_results), result_chunks(search_results)) if active_budget.get() else None,
         )
 
         return parse_follow_up_questions_response(response, num_questions)
@@ -1041,6 +1055,7 @@ Return ONLY a JSON object using this exact schema:
             max_tokens=16000,
             llm_kwargs=self.researcher.cfg.llm_kwargs,
             usage_tag="deep_process_results",
+            budget_evidence=evidence_view(messages[-1]["content"], str(context), document_chunks(str(context))) if active_budget.get() else None,
         )
 
         return parse_research_results_response(response, num_learnings)
@@ -1096,7 +1111,10 @@ Return ONLY a JSON object using this exact schema:
         overhead_start = _tokens_used()
         n_costs_before = len(self._subquery_costs)
         writer_words_before = self._writer_context_words() if self.stop_total_tokens else 0
-        serp_queries = await self.generate_search_queries(query, num_queries=breadth)
+        try:
+            serp_queries = await self.generate_search_queries(query, num_queries=breadth)
+        except NoBudget:
+            serp_queries = []
         print(f"✅ Generated {len(serp_queries)} queries: {[q['query'] for q in serp_queries]}", flush=True)
         progress.total_queries = len(serp_queries)
         if not serp_queries:
@@ -1145,10 +1163,12 @@ Return ONLY a JSON object using this exact schema:
                     sources = researcher.research_sources
 
                     # Process results to extract learnings and citations
-                    results = await self.process_research_results(
-                        query=serp_query['query'],
-                        context=context
-                    )
+                    try:
+                        results = await self.process_research_results(
+                            query=serp_query['query'], context=context
+                        )
+                    except NoBudget:
+                        results = dict(learnings=[], citations={}, followUpQuestions=[])
 
                     # Exact with concurrency 1; an over-estimate otherwise
                     # (overlapping sub-queries are counted together).
@@ -1173,6 +1193,8 @@ Return ONLY a JSON object using this exact schema:
                         'sources': sources if sources else []
                     }
 
+                except NoBudget:
+                    return None
                 except Exception as e:
                     import traceback
                     error_details = traceback.format_exc()
@@ -1524,6 +1546,20 @@ Return ONLY a JSON object using this exact schema:
         }
 
     async def run(self, on_progress=None) -> str:
+        if not _env_flag("GR_STRICT_RESEARCH_BUDGET", False):
+            return await self._run(on_progress)
+        if not self.research_budget or self.budget_output_weight != 5:
+            raise ValueError("Strict research requires a positive budget and output weight 5")
+        ledger = ResearchBudget(self.research_budget, self.budget_exclude_tags)
+        token = active_budget.set(ledger)
+        try:
+            if self.policy_name == "typesafe" or self.researcher.mcp_configs:
+                reject_bypass()
+            return await self._run(on_progress)
+        finally:
+            active_budget.reset(token)
+
+    async def _run(self, on_progress=None) -> str:
         """Run the deep research process and generate final report"""
         print(f"\n🔍 DEEP RESEARCH: Starting with breadth={self.breadth}, depth={self.depth}, concurrency={self.concurrency_limit}", flush=True)
         start_time = time.time()
@@ -1535,7 +1571,10 @@ Return ONLY a JSON object using this exact schema:
         # Log initial costs
         initial_costs = self.researcher.get_costs()
 
-        follow_up_questions = await self.generate_research_plan(self.researcher.query)
+        try:
+            follow_up_questions = await self.generate_research_plan(self.researcher.query)
+        except NoBudget:
+            follow_up_questions = []
         self.trajectory_logger.set_subquestions(follow_up_questions)
         if self.orchestrator is not None and self.orchestrator.needs_embeddings:
             await self._embed_query_and_subquestions(follow_up_questions)
@@ -1555,6 +1594,19 @@ Return ONLY a JSON object using this exact schema:
 
         # Research spend under GR_RESEARCH_BUDGET's rules, before any writing.
         self.research_budget_info["research_spend"] = self._research_spend()
+        ledger = active_budget.get()
+        if ledger:
+            strict = ledger.snapshot()
+            strict["policy_checkpoints"] = len(self.trajectory_logger.trajectory.rounds)
+            strict["budget_preempted_first_policy"] = bool(
+                ledger.denied and not any(row["stage"] == "orchestrator" for row in ledger.attempts)
+                and (self.policy_name in {"prompted", "prompted_scores"}
+                     or not strict["policy_checkpoints"])
+            )
+            self.research_budget_info["strict"] = strict
+            self.research_budget_info["research_spend"] = ledger.actual
+            if ledger.invalid:
+                logger.error("Strict research budget bound violated")
 
         # Get costs after deep research
         research_costs = self.researcher.get_costs() - initial_costs

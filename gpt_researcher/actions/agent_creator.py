@@ -12,6 +12,7 @@ import json_repair
 
 from ..prompts import PromptFamily
 from ..utils.llm import create_chat_completion
+from ..utils.research_budget import NoBudget, InvalidBudget
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,8 @@ async def choose_agent(
             raise ValueError("agent JSON was not an object")
         return agent_dict["server"], agent_dict["agent_role_prompt"]
 
+    except (NoBudget, InvalidBudget):
+        raise
     except Exception as e:
         return await handle_json_error(response)
 

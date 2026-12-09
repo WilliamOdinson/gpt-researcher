@@ -26,6 +26,7 @@ from .latency_tracker import LatencyTracker
 from .llm_call_log import LLMCallLog
 from .token_tracker import TokenTracker
 from .validators import Subtopics
+from .research_budget import active_budget, InvalidBudget, reject_bypass
 
 
 _AZURE_FLEX_MODELS = {"gpt-6.1-sol-1gtjfzlv8i"}
@@ -104,6 +105,7 @@ async def create_chat_completion(
         cost_callback: callable = None,
         reasoning_effort: str | None = ReasoningEfforts.Medium.value,
         usage_tag: str | None = None,
+        budget_evidence=None,
         **kwargs
 ) -> str:
     """Create a chat completion using the OpenAI API
@@ -188,7 +190,15 @@ async def create_chat_completion(
         if request_timeout_s > 0:
             provider_kwargs.setdefault("timeout", request_timeout_s)
 
-    provider = get_llm(llm_provider, **provider_kwargs)
+    ledger = active_budget.get()
+    if ledger and usage_tag in ledger.excluded:
+        ledger = None
+    if ledger and (stream or kwargs or any(k in provider_kwargs for k in (
+        "max_completion_tokens", "max_output_tokens", "model_kwargs", "extra_body",
+        "use_responses_api", "http_async_client", "http_client", "async_client", "client",
+    ))):
+        reject_bypass()
+    provider = None if ledger else get_llm(llm_provider, **provider_kwargs)
     response = ""
     _llm_start = time.time()
     max_attempts = 1 if (stream and websocket is not None) else LLM_MAX_ATTEMPTS
@@ -229,13 +239,33 @@ async def create_chat_completion(
         attempt += 1
         call["attempts"] = attempt
         t_req = time.time()
+        row = None
+        request_messages = messages
+        if ledger:
+            request_messages, row = await ledger.reserve(
+                messages, max_tokens, usage_tag, model, llm_provider, budget_evidence
+            )
+            row.update(call_id=id(call), attempt=len(ledger.attempts))
+            try:
+                provider = get_llm(llm_provider, **{
+                    **provider_kwargs, "max_tokens": row["granted"], "max_retries": 0,
+                })
+            except BaseException:
+                ledger.settle(row, None, "pre_dispatch")
+                raise
         try:
-            request = provider.get_chat_response(messages, stream, websocket, **kwargs)
+            request = provider.get_chat_response(request_messages, stream, websocket, **kwargs)
             if request_timeout_s > 0:
                 response = await asyncio.wait_for(request, timeout=request_timeout_s)
             else:
                 response = await request
+        except asyncio.CancelledError:
+            if ledger:
+                ledger.settle(row, provider.last_usage_metadata, "cancelled")
+            raise
         except asyncio.TimeoutError as exc:
+            if ledger:
+                ledger.settle(row, provider.last_usage_metadata, "timeout")
             last_exception = exc
             call["timeouts"] += 1
             log.warning(
@@ -246,6 +276,8 @@ async def create_chat_completion(
                 await asyncio.sleep(min(2 ** (attempt - 1), 8))
             continue
         except Exception as exc:
+            if ledger:
+                ledger.settle(row, provider.last_usage_metadata, "request_error")
             last_exception = exc
             if is_capacity_error(exc) and call["capacity_wait_s"] < capacity_max_wait_s:
                 # Flex has no capacity right now: wait and retry without using
@@ -269,6 +301,12 @@ async def create_chat_completion(
                 await asyncio.sleep(min(2 ** (attempt - 1), 8))
             continue
 
+        if ledger:
+            ledger.settle(row, provider.last_usage_metadata, "missing_usage" if response else "empty_response")
+            if ledger.invalid:
+                raise InvalidBudget("Provider usage exceeded the strict reservation")
+            if not response and "input_tokens" in row:
+                TokenTracker.track_tokens(model, row["input_tokens"], row["output_tokens"], usage_tag=usage_tag)
         if not response:
             last_exception = RuntimeError("Empty response from LLM provider")
             log.warning(f"LLM returned empty response (attempt {attempt}/{max_attempts})")
@@ -279,7 +317,7 @@ async def create_chat_completion(
         llm_costs = calculate_llm_cost(
             llm_provider=llm_provider,
             model=model,
-            input_content=str(messages),
+            input_content=str(request_messages),
             output_content=response,
             response_metadata=provider.last_response_metadata,
             usage_metadata=provider.last_usage_metadata,
@@ -333,6 +371,7 @@ async def construct_subtopics(
     Returns:
         list: A list of constructed subtopics.
     """
+    reject_bypass()
     try:
         parser = PydanticOutputParser(pydantic_object=Subtopics)
 
